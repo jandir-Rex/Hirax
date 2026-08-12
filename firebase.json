@@ -1,0 +1,1 @@
+{"flutter":{"platforms":{"android":{"default":{"projectId":"baston-haptico","appId":"1:425029521096:android:4ca3c5beaa3a468db69ffd","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"baston-haptico","configurations":{"android":"1:425029521096:android:4ca3c5beaa3a468db69ffd","ios":"1:425029521096:ios:6e53c15f917665b1b69ffd"}}}}}}

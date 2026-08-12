@@ -1,0 +1,16 @@
+_HI R A X :3.5 @hirax
+_HI R A C :3.0 @hirax
+_HI R A K :3.0 @hirax
+_HI R A CK S :2.5 @hirax
+_HI E R A X :2.5 @hirax
+_HY R A X :2.5 @hirax
+_HE R A X :2.5 @hirax
+_I R A X :2.5 @hirax
+_I R A C :2.0 @hirax
+_I R A K :2.0 @hirax
+_YE R A X :2.0 @hirax
+_JI R A X :2.0 @hirax
+_JE R A X :2.0 @hirax
+_AI R A X :2.0 @hirax
+_EI R A X :2.0 @hirax
+_I R A Q :1.5 @hirax

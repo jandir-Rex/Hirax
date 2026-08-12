@@ -1,0 +1,660 @@
+import 'dart:async';
+import 'dart:typed_data';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../../services/openai_service.dart';
+import '../../services/auth_service.dart';
+import '../../services/tts_service.dart';
+import '../../services/stt_service.dart';
+import '../../services/sos_service.dart';
+import '../../services/mensaje_service.dart';
+import '../../services/baston_service.dart';
+import '../../services/camara_service.dart';
+import '../../models/user_model.dart';
+import '../auth/login_screen.dart';
+import 'qr_screen.dart';
+import 'mensajes_invidente_screen.dart';
+
+class InvidenteHome extends StatefulWidget {
+  const InvidenteHome({super.key});
+
+  @override
+  State<InvidenteHome> createState() => _InvidenteHomeState();
+}
+
+class _InvidenteHomeState extends State<InvidenteHome> {
+  final _auth     = AuthService();
+  final _tts      = TtsService();
+  final _stt      = SttService();
+  final _sos      = SosService();
+  final _mensajes = MensajeService();
+  final _openai   = OpenAiService();
+  final _baston   = BastonService();
+  final _camara   = CamaraService();
+
+  final _audioPlayer = AudioPlayer();
+
+  UserModel? _user;
+  bool _enviandoSos   = false;
+  bool _loopIniciado  = false;
+  bool _procesandoMsg = false;
+  String _estadoVoz    = 'Iniciando…';
+  String _ultimoComando = '';
+
+  final Set<String> _mensajesProcesados = {};
+  StreamSubscription? _mensajesSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _arrancar();
+    _escucharMensajesNuevos();
+  }
+
+  @override
+  void dispose() {
+    _mensajesSub?.cancel();
+    _audioPlayer.dispose();
+    _stt.detenerLoop();
+    _sos.detenerActualizacionUbicacion();
+    _tts.dispose();
+    super.dispose();
+  }
+
+  // ── Arranque ───────────────────────────────────────────────────────────────
+
+  Future<void> _arrancar() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    print('▶ [UID] Usuario logueado: $uid');
+    if (uid == null) return;
+
+    final permiso = await Permission.microphone.request();
+    if (!permiso.isGranted) {
+      if (!mounted) return;
+      setState(() => _estadoVoz = 'Permiso de micrófono denegado.');
+      await _tts.hablar('Necesito permiso de micrófono para funcionar.');
+      return;
+    }
+
+    final permisoCamara = await Permission.camera.request();
+    if (!permisoCamara.isGranted) {
+      await _tts.hablar('Necesito permiso de cámara para describir el entorno.');
+    }
+
+    final user = await _auth.getUser(uid);
+    if (!mounted) return;
+    setState(() => _user = user);
+
+    // Iniciar conexión con el bastón en segundo plano
+    _baston.init();
+
+    _stt.pausarParaTts();
+    await _tts.anunciarBienvenida(user?.nombre ?? '');
+    _stt.reanudarTrasTts();
+
+    if (!mounted) return;
+
+    _stt.iniciarLoopContinuo(
+      onComando: (texto) async {
+        if (!mounted) return;
+        setState(() {
+          _estadoVoz    = 'Escuché: "$texto"';
+          _ultimoComando = '';
+        });
+        final resultado = _stt.interpretarComando(texto);
+        await _ejecutarComando(resultado);
+        if (!mounted) return;
+        setState(() => _estadoVoz = 'Hirax escuchando…');
+      },
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _loopIniciado = true;
+      _estadoVoz    = 'Hirax escuchando…';
+    });
+  }
+
+  // ── Mensajes nuevos ────────────────────────────────────────────────────────
+
+  void _escucharMensajesNuevos() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    _mensajesSub = _mensajes.escucharMensajes(uid).listen(
+      (lista) async {
+        if (!mounted) return;
+
+        final nuevos = lista
+            .where((m) => !_mensajesProcesados.contains(m.id))
+            .toList();
+
+        if (nuevos.isEmpty) return;
+        if (_procesandoMsg) return;
+        _procesandoMsg = true;
+
+        for (final msg in nuevos) {
+          if (!mounted) break;
+          _mensajesProcesados.add(msg.id);
+          await _mensajes.marcarLeido(msg.id);
+
+          final remitente = await _auth.getUser(msg.de);
+          if (!mounted) break;
+
+          _stt.pausarParaTts();
+
+          await _tts.anunciarMensaje(remitente?.nombre ?? 'tu cuidador');
+
+          await Future.delayed(const Duration(milliseconds: 400));
+
+          try {
+            await _audioPlayer.stop();
+            await _audioPlayer.play(UrlSource(msg.url));
+            print('▶ [MENSAJES] Reproduciendo audio: ${msg.url}');
+
+            await _audioPlayer.onPlayerComplete.first;
+            print('▶ [MENSAJES] Audio completado');
+          } catch (e) {
+            print('▶ [MENSAJES] Error reproduciendo audio: $e');
+          }
+
+          _stt.reanudarTrasTts();
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
+
+        _procesandoMsg = false;
+      },
+      onError: (e) => print('▶ [MENSAJES] Stream error: $e'),
+    );
+  }
+
+  // ── Ejecución de comandos ──────────────────────────────────────────────────
+
+  Future<void> _ejecutarComando(ResultadoComando resultado) async {
+    if (!mounted) return;
+    setState(() => _ultimoComando = resultado.comando.name);
+
+    _stt.pausarParaTts();
+
+    switch (resultado.comando) {
+
+      case ComandoHirax.decirHora:
+        final ahora  = DateTime.now();
+        final hora12 = ahora.hour > 12
+            ? ahora.hour - 12
+            : ahora.hour == 0 ? 12 : ahora.hour;
+        final minutos = ahora.minute.toString().padLeft(2, '0');
+        final periodo = ahora.hour < 12
+            ? 'de la mañana'
+            : ahora.hour < 19 ? 'de la tarde' : 'de la noche';
+        await _tts.hablar('Son las $hora12 con $minutos $periodo.');
+        break;
+
+      case ComandoHirax.decirFecha:
+        final ahora  = DateTime.now();
+        final diaSem = _nombreDia(ahora.weekday);
+        final mes    = _nombreMes(ahora.month);
+        await _tts.hablar(
+            'Hoy es $diaSem ${ahora.day} de $mes de ${ahora.year}.');
+        break;
+
+      case ComandoHirax.decirBateria:
+        final texto = await _stt.obtenerEstadoBateria();
+        await _tts.hablar(texto);
+        break;
+
+      case ComandoHirax.decirNombre:
+        await _tts.hablar(
+            'Tu nombre registrado es ${_user?.nombre ?? 'desconocido'}.');
+        break;
+
+      case ComandoHirax.mostrarQr:
+        if (_user == null) { await _tts.hablar('Cargando datos, espera.'); break; }
+        await _tts.hablar('Mostrando tu código QR.');
+        if (!mounted) break;
+        Navigator.push(context,
+            MaterialPageRoute(builder: (_) => QrScreen(user: _user!)));
+        break;
+
+      case ComandoHirax.decirCodigo:
+        final codigo = _user?.codigoVinculacion ?? '';
+        if (codigo.isEmpty) {
+          await _tts.hablar('No tienes código de vinculación asignado aún.');
+        } else {
+          await _tts.hablar(
+              'Tu código de vinculación es: ${codigo.split('').join(', ')}.');
+        }
+        break;
+
+      case ComandoHirax.irMensajes:
+        if (_user == null) { await _tts.hablar('Cargando datos, espera.'); break; }
+        await _tts.hablar('Abriendo tus mensajes.');
+        if (!mounted) break;
+        Navigator.push(context, MaterialPageRoute(
+            builder: (_) => MensajesInvidenteScreen(uid: _user!.uid)));
+        break;
+
+      case ComandoHirax.irInicio:
+        await _tts.hablar('Ya estás en la pantalla principal.');
+        break;
+
+      case ComandoHirax.llamarCuidador:
+        await _tts.hablar('Marcando a tu cuidador.');
+        await _abrirMarcador('');
+        break;
+
+      case ComandoHirax.llamarContacto:
+        final nombre = resultado.payload ?? '';
+        await _tts.hablar('Buscando a $nombre en tus contactos.');
+        await _abrirMarcadorConNombre(nombre);
+        break;
+
+      case ComandoHirax.enviarSos:
+        _stt.reanudarTrasTts();
+        await _enviarSos(desdePausa: false);
+        return;
+
+      // ── VISIÓN — bastón si conectado, celular si no ──────────────────────
+
+      case ComandoHirax.describirEntorno:
+        await _ejecutarVision(
+          mensajeEspera: 'Analizando lo que hay frente a ti, un momento.',
+          accion: (img, dist) =>
+              _openai.describirEntorno(imagenJpeg: img, distanciaMetros: dist),
+        );
+        return;
+
+      case ComandoHirax.describirObjeto:
+        await _ejecutarVision(
+          mensajeEspera: 'Identificando el objeto, un momento.',
+          accion: (img, _) => _openai.describirObjeto(imagenJpeg: img),
+        );
+        return;
+
+      case ComandoHirax.leerTexto:
+        await _ejecutarVision(
+          mensajeEspera: 'Leyendo el texto, un momento.',
+          accion: (img, _) => _openai.leerTexto(imagenJpeg: img),
+        );
+        return;
+
+      case ComandoHirax.encontrarBaston:
+        await _tts.hablar('Buscando el bastón.');
+        final exito = await _baston.encontrar();
+        await _tts.hablar(exito
+            ? 'El bastón está pitando. Sigue el sonido.'
+            : 'No pude contactar al bastón. '
+              'Asegúrate de estar en la misma red WiFi.');
+        _stt.reanudarTrasTts();
+        return;
+
+      case ComandoHirax.activarDescanso:
+        await _tts.hablar('Bastón en modo descanso. El sensor y los motores quedan en pausa.');
+        await _baston.activarDescanso();
+        break;
+
+      case ComandoHirax.desactivarDescanso:
+        await _tts.hablar('Bastón reactivado. El sensor vuelve a funcionar.');
+        await _baston.desactivarDescanso();
+        break;
+
+      case ComandoHirax.pedirAyuda:
+        await _tts.hablar(SttService.textoAyuda);
+        break;
+
+      case ComandoHirax.desconocido:
+        await _tts.hablar(
+          'No entendí el comando. '
+          'Di Hirax ayuda para escuchar los comandos disponibles.',
+        );
+        break;
+    }
+
+    _stt.reanudarTrasTts();
+  }
+
+  // ── Visión unificada: bastón si conectado, celular si no ─────────────────
+
+  Future<void> _ejecutarVision({
+    required String mensajeEspera,
+    required Future<String> Function(Uint8List imagen, double? distancia) accion,
+  }) async {
+    _stt.pausarParaTts();
+    await _tts.hablar(mensajeEspera);
+
+    Uint8List? imagen;
+    double? distancia;
+
+    // Intentar con bastón primero
+    if (_baston.conectado) {
+      print('[VISION] Usando cámara del bastón (${_baston.modo.name})');
+      distancia = await _baston.obtenerDistanciaMetros();
+      imagen    = await _baston.tomarFoto();
+
+      if (imagen == null) {
+        print('[VISION] Bastón conectado pero foto falló → fallback celular');
+        await _tts.hablar(
+          'No pude obtener imagen del bastón, '
+          'usando la cámara del teléfono.',
+        );
+      }
+    }
+
+    // Fallback a cámara del celular
+    if (imagen == null) {
+      print('[VISION] Usando cámara del celular');
+      imagen = await _camara.tomarFoto();
+    }
+
+    if (imagen == null) {
+      await _tts.hablar(
+        'No pude acceder a ninguna cámara. '
+        'Verifica que el bastón o el permiso de cámara estén disponibles.',
+      );
+      _stt.reanudarTrasTts();
+      return;
+    }
+
+    try {
+      final descripcion = await accion(imagen, distancia);
+      await _tts.hablar(descripcion);
+    } catch (e) {
+      print('[VISION] Error: $e');
+      await _tts.hablar('Ocurrió un error al analizar la imagen.');
+    }
+
+    _stt.reanudarTrasTts();
+  }
+
+  // ── SOS ───────────────────────────────────────────────────────────────────
+
+  Future<void> _enviarSos({bool desdePausa = true}) async {
+    if (_user == null) return;
+    if (mounted) setState(() => _enviandoSos = true);
+    if (desdePausa) _stt.pausarParaTts();
+    await _tts.hablar('Enviando alerta de emergencia. Un momento.');
+    final sosId = await _sos.enviarSos(_user!.uid);
+    if (sosId != null) {
+      _sos.iniciarActualizacionUbicacion(sosId);
+      await _tts.hablar(
+          'Alerta enviada. Tu cuidador fue notificado con tu ubicación.');
+    } else {
+      await _tts.hablar(
+          'No se pudo enviar la alerta. Verifica tu GPS.');
+    }
+    if (desdePausa) _stt.reanudarTrasTts();
+    if (mounted) setState(() => _enviandoSos = false);
+  }
+
+  // ── Llamadas ──────────────────────────────────────────────────────────────
+
+  Future<void> _abrirMarcador(String numero) async {
+    final uri = numero.isEmpty ? Uri.parse('tel:') : Uri.parse('tel:$numero');
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri);
+    } else {
+      await _tts.hablar('No se pudo abrir el marcador telefónico.');
+    }
+  }
+
+  Future<void> _abrirMarcadorConNombre(String nombre) async {
+    if (await canLaunchUrl(Uri.parse('tel:'))) {
+      await launchUrl(Uri.parse('tel:'));
+    } else {
+      await _tts.hablar('No se pudo abrir el marcador para llamar a $nombre.');
+    }
+  }
+
+  // ── Utilidades fecha ──────────────────────────────────────────────────────
+
+  String _nombreMes(int m) => const [
+    '', 'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+    'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',
+  ][m];
+
+  String _nombreDia(int d) => const [
+    '', 'lunes', 'martes', 'miércoles', 'jueves',
+    'viernes', 'sábado', 'domingo',
+  ][d];
+
+  // ── UI ────────────────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF0A0A0A),
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildHeader(),
+            Expanded(child: _buildEstadoVoz()),
+            _buildAcciones(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Hola, ${_user?.nombre ?? ''}',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white, fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const Text('Modo invidente activo',
+                    style: TextStyle(color: Color(0xFF1E88E5), fontSize: 13)),
+              ],
+            ),
+          ),
+          if (_ultimoComando.isNotEmpty)
+            Container(
+              constraints: const BoxConstraints(maxWidth: 110),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E88E5).withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _ultimoComando,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Color(0xFF1E88E5), fontSize: 10),
+              ),
+            ),
+          IconButton(
+            onPressed: () async {
+              _mensajesSub?.cancel();
+              _stt.detenerLoop();
+              await _auth.logout();
+              if (!mounted) return;
+              Navigator.pushReplacement(context,
+                  MaterialPageRoute(builder: (_) => const LoginScreen()));
+            },
+            icon: const Icon(Icons.logout, color: Colors.grey),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEstadoVoz() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 400),
+            width: 170, height: 170,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _loopIniciado
+                  ? const Color(0xFF1E88E5).withValues(alpha: 0.12)
+                  : const Color(0xFF1A1A1A),
+              border: Border.all(
+                color: _loopIniciado
+                    ? const Color(0xFF1E88E5)
+                    : Colors.grey.shade700,
+                width: 3,
+              ),
+              boxShadow: _loopIniciado
+                  ? [BoxShadow(
+                      color: const Color(0xFF1E88E5).withValues(alpha: 0.25),
+                      blurRadius: 30, spreadRadius: 8,
+                    )]
+                  : [],
+            ),
+            child: const Icon(Icons.hearing,
+                color: Color(0xFF1E88E5), size: 68),
+          ),
+          const SizedBox(height: 22),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              child: Text(
+                _estadoVoz,
+                key: ValueKey(_estadoVoz),
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: _loopIniciado
+                      ? const Color(0xFF1E88E5)
+                      : Colors.grey,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Ej: "Hirax, describe" • "Hirax, ayuda"',
+            style: TextStyle(color: Colors.grey.shade700, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAcciones() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      child: Column(
+        children: [
+          SizedBox(
+            width: double.infinity, height: 64,
+            child: ElevatedButton.icon(
+              onPressed: _enviandoSos
+                  ? null
+                  : () => _enviarSos(desdePausa: true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red.shade700,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+              ),
+              icon: _enviandoSos
+                  ? const SizedBox(
+                      width: 20, height: 20,
+                      child: CircularProgressIndicator(
+                          color: Colors.white, strokeWidth: 2))
+                  : const Icon(Icons.sos, color: Colors.white, size: 28),
+              label: Text(
+                _enviandoSos ? 'Enviando…' : 'EMERGENCIA SOS',
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 18,
+                    fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(child: _botonAccion(
+                icono: Icons.qr_code, label: 'Mi QR',
+                onTap: () async {
+                  if (_user == null) return;
+                  _stt.pausarParaTts();
+                  await _tts.hablar('Mostrando tu código QR.');
+                  _stt.reanudarTrasTts();
+                  if (!mounted) return;
+                  Navigator.push(context, MaterialPageRoute(
+                      builder: (_) => QrScreen(user: _user!)));
+                },
+              )),
+              const SizedBox(width: 12),
+              Expanded(child: _botonAccion(
+                icono: Icons.message, label: 'Mensajes',
+                onTap: () async {
+                  if (_user == null) return;
+                  _stt.pausarParaTts();
+                  await _tts.hablar('Abriendo mensajes.');
+                  _stt.reanudarTrasTts();
+                  if (!mounted) return;
+                  Navigator.push(context, MaterialPageRoute(
+                      builder: (_) => MensajesInvidenteScreen(uid: _user!.uid)));
+                },
+              )),
+              const SizedBox(width: 12),
+              Expanded(child: _botonAccion(
+                icono: Icons.camera_alt_outlined, label: 'Describir',
+                onTap: () => _ejecutarVision(
+                  mensajeEspera: 'Analizando lo que hay frente a ti.',
+                  accion: (img, dist) => _openai.describirEntorno(
+                    imagenJpeg: img,
+                    distanciaMetros: dist,
+                  ),
+                ),
+              )),
+              const SizedBox(width: 12),
+              Expanded(child: _botonAccion(
+                icono: Icons.help_outline, label: 'Ayuda',
+                onTap: () async {
+                  _stt.pausarParaTts();
+                  await _tts.hablar(SttService.textoAyuda);
+                  _stt.reanudarTrasTts();
+                },
+              )),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _botonAccion({
+    required IconData icono,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1A1A1A),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.grey.shade800),
+        ),
+        child: Column(
+          children: [
+            Icon(icono, color: const Color(0xFF1E88E5), size: 26),
+            const SizedBox(height: 5),
+            Text(label,
+                style: const TextStyle(color: Colors.white, fontSize: 12)),
+          ],
+        ),
+      ),
+    );
+  }
+}

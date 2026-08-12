@@ -1,0 +1,9 @@
+{
+    "workbench.colorCustomizations": {
+        "titleBar.activeBackground": "#b82e2e",
+        "titleBar.activeForeground": "#ffffff",
+        "titleBar.inactiveBackground": "#7d3636",
+        "titleBar.inactiveForeground": "#ffffff"
+    },
+    "liveServer.settings.port": 5501
+}
