@@ -11,6 +11,7 @@ class TtsService {
 
   Future<void> inicializar() async {
     if (_inicializado) return;
+    await _tts.awaitSpeakCompletion(true);
     await _tts.setLanguage('es-PE');
     await _tts.setSpeechRate(0.5);
     await _tts.setVolume(1.0);

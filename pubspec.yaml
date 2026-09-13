@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
+  
 
   # HTTP
   http: ^1.2.0
@@ -39,6 +40,7 @@ dependencies:
   # QR
   qr_flutter: ^4.1.0
   mobile_scanner: ^5.2.3
+  image_picker: ^1.1.2
 
   # Permisos
   permission_handler: ^12.0.1
@@ -46,8 +48,9 @@ dependencies:
   # Pantalla encendida / background
   wakelock_plus: ^1.1.4
 
-  # Utilidades
+    # Utilidades
   shared_preferences: ^2.3.2
+  flutter_secure_storage: ^9.2.2   # ← NUEVO: guarda credenciales WiFi cifradas
   intl: ^0.20.2
   uuid: ^4.5.3
   url_launcher: ^6.3.2

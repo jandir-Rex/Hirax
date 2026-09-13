@@ -17,6 +17,8 @@ class AppConstants {
   static const String colUsers = 'users';
   static const String colMensajes = 'mensajes';
   static const String colSos = 'sos';
+  static const String colWifiConfig = 'wifi_config';       // ← NUEVO: credencial activa por invidente
+  static const String colWifiHistorial = 'wifi_historial'; // ← NUEVO: histórico para deduplicación
 
   // Máximo cuidadores por invidente
   static const int maxCuidadores = 2;

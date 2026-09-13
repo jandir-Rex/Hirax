@@ -13,7 +13,9 @@ import '../../services/sos_service.dart';
 import '../../services/mensaje_service.dart';
 import '../../services/baston_service.dart';
 import '../../services/camara_service.dart';
+import '../../services/wifi_vinculacion_service.dart';
 import '../../models/user_model.dart';
+import '../../models/wifi_config_model.dart';
 import '../auth/login_screen.dart';
 import 'qr_screen.dart';
 import 'mensajes_invidente_screen.dart';
@@ -34,29 +36,42 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   final _openai   = OpenAiService();
   final _baston   = BastonService();
   final _camara   = CamaraService();
+  final _wifiService = WifiVinculacionService();
 
   final _audioPlayer = AudioPlayer();
 
   UserModel? _user;
   bool _enviandoSos   = false;
   bool _loopIniciado  = false;
-  bool _procesandoMsg = false;
   String _estadoVoz    = 'Iniciando…';
   String _ultimoComando = '';
 
   final Set<String> _mensajesProcesados = {};
+  final Set<String> _wifiProcesadas = {};
   StreamSubscription? _mensajesSub;
+  StreamSubscription? _wifiSub;
+
+  // ── Cola compartida de anuncios TTS (bienvenida + mensajes + wifi) ─────────
+  // Todo lo que hable por TTS de forma "espontánea" (no disparado por un
+  // comando de voz directo del usuario) pasa por acá, para que nunca se
+  // solapen dos pausarParaTts()/reanudarTrasTts() al mismo tiempo. Eso era
+  // lo que causaba que el saludo se perdiera y que el micrófono no se
+  // reactivara después de reproducir un mensaje pendiente.
+  final List<Future<void> Function()> _colaAnuncios = [];
+  bool _procesandoCola = false;
 
   @override
   void initState() {
     super.initState();
     _arrancar();
     _escucharMensajesNuevos();
+    _escucharCredencialesWifi();
   }
 
   @override
   void dispose() {
     _mensajesSub?.cancel();
+    _wifiSub?.cancel();
     _audioPlayer.dispose();
     _stt.detenerLoop();
     _sos.detenerActualizacionUbicacion();
@@ -91,9 +106,15 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     // Iniciar conexión con el bastón en segundo plano
     _baston.init();
 
-    _stt.pausarParaTts();
-    await _tts.anunciarBienvenida(user?.nombre ?? '');
-    _stt.reanudarTrasTts();
+    // ── Saludo de bienvenida — ahora pasa por la cola compartida ────────────
+    // Si en este mismo instante llega un mensaje pendiente o una credencial
+    // WiFi (listeners ya activos desde initState), se encolará detrás de
+    // este anuncio y se reproducirá justo después, nunca al mismo tiempo.
+    await _encolarAnuncio(() async {
+      await _stt.pausarParaTts();
+      await _tts.anunciarBienvenida(user?.nombre ?? '');
+      await _stt.reanudarTrasTts();
+    });
 
     if (!mounted) return;
 
@@ -118,6 +139,26 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     });
   }
 
+  // ── Cola compartida de anuncios (bienvenida + mensajes + wifi) ─────────────
+
+  Future<void> _encolarAnuncio(Future<void> Function() anuncio) async {
+    _colaAnuncios.add(anuncio);
+    if (_procesandoCola) return; // ya hay un procesador corriendo, se sumó a la fila
+    _procesandoCola = true;
+    while (_colaAnuncios.isNotEmpty) {
+      final siguiente = _colaAnuncios.removeAt(0);
+      try {
+        await siguiente();
+      } catch (e) {
+        print('▶ [COLA] Error procesando anuncio: $e');
+        // Aseguramos que el STT quede reanudado aunque un anuncio falle,
+        // para que el micrófono nunca se quede "colgado" en pausa.
+        await _stt.reanudarTrasTts();
+      }
+    }
+    _procesandoCola = false;
+  }
+
   // ── Mensajes nuevos ────────────────────────────────────────────────────────
 
   void _escucharMensajesNuevos() {
@@ -125,7 +166,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     if (uid == null) return;
 
     _mensajesSub = _mensajes.escucharMensajes(uid).listen(
-      (lista) async {
+      (lista) {
         if (!mounted) return;
 
         final nuevos = lista
@@ -133,41 +174,80 @@ class _InvidenteHomeState extends State<InvidenteHome> {
             .toList();
 
         if (nuevos.isEmpty) return;
-        if (_procesandoMsg) return;
-        _procesandoMsg = true;
 
         for (final msg in nuevos) {
-          if (!mounted) break;
           _mensajesProcesados.add(msg.id);
-          await _mensajes.marcarLeido(msg.id);
+          _encolarAnuncio(() async {
+            if (!mounted) return;
+            await _mensajes.marcarLeido(msg.id);
 
-          final remitente = await _auth.getUser(msg.de);
-          if (!mounted) break;
+            final remitente = await _auth.getUser(msg.de);
+            if (!mounted) return;
 
-          _stt.pausarParaTts();
+            await _stt.pausarParaTts();
+            await _tts.anunciarMensaje(remitente?.nombre ?? 'tu cuidador');
+            await Future.delayed(const Duration(milliseconds: 600));
 
-          await _tts.anunciarMensaje(remitente?.nombre ?? 'tu cuidador');
+            try {
+              await _audioPlayer.stop();
+              await _audioPlayer.play(UrlSource(msg.url));
+              print('▶ [MENSAJES] Reproduciendo audio: ${msg.url}');
 
-          await Future.delayed(const Duration(milliseconds: 400));
+              await _audioPlayer.onPlayerComplete.first;
+              print('▶ [MENSAJES] Audio completado');
+            } catch (e) {
+              print('▶ [MENSAJES] Error reproduciendo audio: $e');
+            }
 
-          try {
-            await _audioPlayer.stop();
-            await _audioPlayer.play(UrlSource(msg.url));
-            print('▶ [MENSAJES] Reproduciendo audio: ${msg.url}');
-
-            await _audioPlayer.onPlayerComplete.first;
-            print('▶ [MENSAJES] Audio completado');
-          } catch (e) {
-            print('▶ [MENSAJES] Error reproduciendo audio: $e');
-          }
-
-          _stt.reanudarTrasTts();
-          await Future.delayed(const Duration(milliseconds: 300));
+            await _stt.reanudarTrasTts();
+            await Future.delayed(const Duration(milliseconds: 300));
+          });
         }
-
-        _procesandoMsg = false;
       },
       onError: (e) => print('▶ [MENSAJES] Stream error: $e'),
+    );
+  }
+
+  // ── Credenciales WiFi nuevas (enviadas por el cuidador) ────────────────────
+
+  void _escucharCredencialesWifi() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    _wifiSub = _wifiService.escucharCredencialesPendientes(uid).listen(
+      (lista) {
+        if (!mounted) return;
+
+        final nuevas = lista
+            .where((c) => !_wifiProcesadas.contains(c.id))
+            .toList();
+
+        if (nuevas.isEmpty) return;
+
+        for (final cred in nuevas) {
+          _wifiProcesadas.add(cred.id);
+          _encolarAnuncio(() async {
+            await _stt.pausarParaTts();
+            await _tts.hablar(
+              '${cred.deNombre} envió credenciales, '
+              'credenciales recibidas correctamente.',
+            );
+
+            try {
+              await _wifiService.guardarLocalYMarcar(cred, 'enviado_ble');
+              // TODO: enganchar aquí el intento real de envío BLE al bastón
+              // cuando esté listo baston_ble_service.dart. Si el BLE ya está
+              // conectado, se envía de inmediato; si no, queda guardado
+              // localmente y se reintenta apenas conecte.
+            } catch (e) {
+              print('▶ [WIFI] Error guardando credencial: $e');
+            }
+
+            await _stt.reanudarTrasTts();
+          });
+        }
+      },
+      onError: (e) => print('▶ [WIFI] Stream error: $e'),
     );
   }
 
@@ -177,7 +257,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     if (!mounted) return;
     setState(() => _ultimoComando = resultado.comando.name);
 
-    _stt.pausarParaTts();
+    await _stt.pausarParaTts();
 
     switch (resultado.comando) {
 
@@ -211,13 +291,20 @@ class _InvidenteHomeState extends State<InvidenteHome> {
             'Tu nombre registrado es ${_user?.nombre ?? 'desconocido'}.');
         break;
 
+      // ── QR — el STT se queda pausado; QrScreen reanuda al salir ──────────
       case ComandoHirax.mostrarQr:
-        if (_user == null) { await _tts.hablar('Cargando datos, espera.'); break; }
+        if (_user == null) {
+          await _tts.hablar('Cargando datos, espera.');
+          break;
+        }
         await _tts.hablar('Mostrando tu código QR.');
-        if (!mounted) break;
-        Navigator.push(context,
+        if (!mounted) { await _stt.reanudarTrasTts(); return; }
+        await Navigator.push(context,
             MaterialPageRoute(builder: (_) => QrScreen(user: _user!)));
-        break;
+        // Al volver de QrScreen (botón atrás / pop), recién reanudamos.
+        if (!mounted) return;
+        await _stt.reanudarTrasTts();
+        return;
 
       case ComandoHirax.decirCodigo:
         final codigo = _user?.codigoVinculacion ?? '';
@@ -229,13 +316,19 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         }
         break;
 
+      // ── Mensajes — mismo criterio: STT pausado hasta volver ──────────────
       case ComandoHirax.irMensajes:
-        if (_user == null) { await _tts.hablar('Cargando datos, espera.'); break; }
+        if (_user == null) {
+          await _tts.hablar('Cargando datos, espera.');
+          break;
+        }
         await _tts.hablar('Abriendo tus mensajes.');
-        if (!mounted) break;
-        Navigator.push(context, MaterialPageRoute(
+        if (!mounted) { await _stt.reanudarTrasTts(); return; }
+        await Navigator.push(context, MaterialPageRoute(
             builder: (_) => MensajesInvidenteScreen(uid: _user!.uid)));
-        break;
+        if (!mounted) return;
+        await _stt.reanudarTrasTts();
+        return;
 
       case ComandoHirax.irInicio:
         await _tts.hablar('Ya estás en la pantalla principal.');
@@ -253,7 +346,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         break;
 
       case ComandoHirax.enviarSos:
-        _stt.reanudarTrasTts();
+        await _stt.reanudarTrasTts();
         await _enviarSos(desdePausa: false);
         return;
 
@@ -288,7 +381,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
             ? 'El bastón está pitando. Sigue el sonido.'
             : 'No pude contactar al bastón. '
               'Asegúrate de estar en la misma red WiFi.');
-        _stt.reanudarTrasTts();
+        await _stt.reanudarTrasTts();
         return;
 
       case ComandoHirax.activarDescanso:
@@ -313,7 +406,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         break;
     }
 
-    _stt.reanudarTrasTts();
+    await _stt.reanudarTrasTts();
   }
 
   // ── Visión unificada: bastón si conectado, celular si no ─────────────────
@@ -322,7 +415,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     required String mensajeEspera,
     required Future<String> Function(Uint8List imagen, double? distancia) accion,
   }) async {
-    _stt.pausarParaTts();
+    await _stt.pausarParaTts();
     await _tts.hablar(mensajeEspera);
 
     Uint8List? imagen;
@@ -354,7 +447,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         'No pude acceder a ninguna cámara. '
         'Verifica que el bastón o el permiso de cámara estén disponibles.',
       );
-      _stt.reanudarTrasTts();
+      await _stt.reanudarTrasTts();
       return;
     }
 
@@ -366,7 +459,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
       await _tts.hablar('Ocurrió un error al analizar la imagen.');
     }
 
-    _stt.reanudarTrasTts();
+    await _stt.reanudarTrasTts();
   }
 
   // ── SOS ───────────────────────────────────────────────────────────────────
@@ -374,7 +467,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   Future<void> _enviarSos({bool desdePausa = true}) async {
     if (_user == null) return;
     if (mounted) setState(() => _enviandoSos = true);
-    if (desdePausa) _stt.pausarParaTts();
+    if (desdePausa) await _stt.pausarParaTts();
     await _tts.hablar('Enviando alerta de emergencia. Un momento.');
     final sosId = await _sos.enviarSos(_user!.uid);
     if (sosId != null) {
@@ -385,7 +478,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
       await _tts.hablar(
           'No se pudo enviar la alerta. Verifica tu GPS.');
     }
-    if (desdePausa) _stt.reanudarTrasTts();
+    if (desdePausa) await _stt.reanudarTrasTts();
     if (mounted) setState(() => _enviandoSos = false);
   }
 
@@ -477,6 +570,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
           IconButton(
             onPressed: () async {
               _mensajesSub?.cancel();
+              _wifiSub?.cancel();
               _stt.detenerLoop();
               await _auth.logout();
               if (!mounted) return;
@@ -490,59 +584,63 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     );
   }
 
+  // ── FIX overflow: SingleChildScrollView evita el error de 101px cuando
+  //    el espacio vertical disponible se reduce (ej. teclado abierto) ───────
   Widget _buildEstadoVoz() {
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 400),
-            width: 170, height: 170,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _loopIniciado
-                  ? const Color(0xFF1E88E5).withValues(alpha: 0.12)
-                  : const Color(0xFF1A1A1A),
-              border: Border.all(
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 400),
+              width: 170, height: 170,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
                 color: _loopIniciado
-                    ? const Color(0xFF1E88E5)
-                    : Colors.grey.shade700,
-                width: 3,
-              ),
-              boxShadow: _loopIniciado
-                  ? [BoxShadow(
-                      color: const Color(0xFF1E88E5).withValues(alpha: 0.25),
-                      blurRadius: 30, spreadRadius: 8,
-                    )]
-                  : [],
-            ),
-            child: const Icon(Icons.hearing,
-                color: Color(0xFF1E88E5), size: 68),
-          ),
-          const SizedBox(height: 22),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 32),
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 200),
-              child: Text(
-                _estadoVoz,
-                key: ValueKey(_estadoVoz),
-                textAlign: TextAlign.center,
-                style: TextStyle(
+                    ? const Color(0xFF1E88E5).withValues(alpha: 0.12)
+                    : const Color(0xFF1A1A1A),
+                border: Border.all(
                   color: _loopIniciado
                       ? const Color(0xFF1E88E5)
-                      : Colors.grey,
-                  fontSize: 15,
+                      : Colors.grey.shade700,
+                  width: 3,
+                ),
+                boxShadow: _loopIniciado
+                    ? [BoxShadow(
+                        color: const Color(0xFF1E88E5).withValues(alpha: 0.25),
+                        blurRadius: 30, spreadRadius: 8,
+                      )]
+                    : [],
+              ),
+              child: const Icon(Icons.hearing,
+                  color: Color(0xFF1E88E5), size: 68),
+            ),
+            const SizedBox(height: 22),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 32),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                child: Text(
+                  _estadoVoz,
+                  key: ValueKey(_estadoVoz),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: _loopIniciado
+                        ? const Color(0xFF1E88E5)
+                        : Colors.grey,
+                    fontSize: 15,
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Ej: "Hirax, describe" • "Hirax, ayuda"',
-            style: TextStyle(color: Colors.grey.shade700, fontSize: 11),
-          ),
-        ],
+            const SizedBox(height: 8),
+            Text(
+              'Ej: "Hirax, describe" • "Hirax, ayuda"',
+              style: TextStyle(color: Colors.grey.shade700, fontSize: 11),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -584,12 +682,13 @@ class _InvidenteHomeState extends State<InvidenteHome> {
                 icono: Icons.qr_code, label: 'Mi QR',
                 onTap: () async {
                   if (_user == null) return;
-                  _stt.pausarParaTts();
+                  await _stt.pausarParaTts();
                   await _tts.hablar('Mostrando tu código QR.');
-                  _stt.reanudarTrasTts();
-                  if (!mounted) return;
-                  Navigator.push(context, MaterialPageRoute(
+                  if (!mounted) { await _stt.reanudarTrasTts(); return; }
+                  await Navigator.push(context, MaterialPageRoute(
                       builder: (_) => QrScreen(user: _user!)));
+                  if (!mounted) return;
+                  await _stt.reanudarTrasTts();
                 },
               )),
               const SizedBox(width: 12),
@@ -597,12 +696,13 @@ class _InvidenteHomeState extends State<InvidenteHome> {
                 icono: Icons.message, label: 'Mensajes',
                 onTap: () async {
                   if (_user == null) return;
-                  _stt.pausarParaTts();
+                  await _stt.pausarParaTts();
                   await _tts.hablar('Abriendo mensajes.');
-                  _stt.reanudarTrasTts();
-                  if (!mounted) return;
-                  Navigator.push(context, MaterialPageRoute(
+                  if (!mounted) { await _stt.reanudarTrasTts(); return; }
+                  await Navigator.push(context, MaterialPageRoute(
                       builder: (_) => MensajesInvidenteScreen(uid: _user!.uid)));
+                  if (!mounted) return;
+                  await _stt.reanudarTrasTts();
                 },
               )),
               const SizedBox(width: 12),
@@ -620,9 +720,9 @@ class _InvidenteHomeState extends State<InvidenteHome> {
               Expanded(child: _botonAccion(
                 icono: Icons.help_outline, label: 'Ayuda',
                 onTap: () async {
-                  _stt.pausarParaTts();
+                  await _stt.pausarParaTts();
                   await _tts.hablar(SttService.textoAyuda);
-                  _stt.reanudarTrasTts();
+                  await _stt.reanudarTrasTts();
                 },
               )),
             ],

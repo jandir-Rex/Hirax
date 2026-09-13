@@ -39,23 +39,24 @@ class SttService {
     await _methodChannel.invokeMethod('iniciarServicio');
     _servicioActivo = true;
 
+    // IMPORTANTE: HiraxAudioService.kt (lado nativo) ya exige el gesto de
+    // agitar + la wake word "Hirax" antes de mandar nada por este
+    // EventChannel. Lo que llega aquí es SIEMPRE el comando ya limpio,
+    // sin "Hirax" — Kotlin lo extrae y lo recorta antes de enviarlo
+    // (ver HiraxAudioService.extraerComando / onResults).
+    //
+    // Por eso este listener ya NO vuelve a buscar la wake word: si lo
+    // hiciera, nunca la encontraría (porque ya no está en el texto) y
+    // todo terminaría cayendo en ComandoHirax.desconocido, que es
+    // exactamente el bug que estábamos viendo ("digo Hirax, hora y
+    // nada").
     _suscripcion = _eventChannel.receiveBroadcastStream().listen(
       (dynamic evento) {
-        final raw = evento?.toString() ?? '';
-        if (raw.isEmpty) return;
+        final texto = evento?.toString().trim() ?? '';
+        if (texto.isEmpty) return;
 
-        final candidatos = raw.split('|');
-        final conWakeWord = candidatos.firstWhere(
-          (c) => _tieneWakeWord(_normalizar(c)),
-          orElse: () => '',
-        );
-
-        final texto = conWakeWord.isNotEmpty ? conWakeWord : candidatos.first;
-
-        if (texto.isNotEmpty) {
-          print('[STT] Procesando: "$texto" (de: "$raw")');
-          _onComandoDetectado?.call(texto);
-        }
+        print('[STT] Comando recibido de Kotlin: "$texto"');
+        _onComandoDetectado?.call(texto);
       },
       onError: (error) => print('[STT] Error: $error'),
     );
@@ -97,12 +98,16 @@ class SttService {
   }
 
   // ── Intérprete de comandos ─────────────────────────────────────────────
+  //
+  // Recibe el comando YA SIN wake word (Kotlin se encargó de eso). No se
+  // vuelve a validar "Hirax" aquí — solo se interpreta qué acción pidió
+  // el usuario.
 
   ResultadoComando interpretarComando(String texto) {
     final t = _normalizar(texto);
     print('[CMD] Interpretando: "$t"');
 
-    if (!_tieneWakeWord(t)) {
+    if (t.isEmpty) {
       return const ResultadoComando(ComandoHirax.desconocido);
     }
 
@@ -165,7 +170,7 @@ class SttService {
       return const ResultadoComando(ComandoHirax.irInicio);
     }
 
-    // ── Nuevos: cámara del bastón ──────────────────────────────────────────
+    // ── Cámara del bastón ────────────────────────────────────────────────
 
     // "leer texto" va ANTES que "describir" para no capturarlo con _match genérico
     if (_match(t, ['lee', 'leer', 'que dice', 'que pone', 'lee esto',
@@ -183,7 +188,7 @@ class SttService {
       return const ResultadoComando(ComandoHirax.describirEntorno);
     }
 
-    // ── Nuevo: encontrar bastón ────────────────────────────────────────────
+    // ── Encontrar bastón ─────────────────────────────────────────────────
     if (_match(t, ['encuentra el baston', 'donde esta el baston',
         'busca el baston', 'buscar baston', 'encontrar baston',
         'donde esta mi baston', 'haz sonar el baston', 'pitar baston',
@@ -191,7 +196,7 @@ class SttService {
       return const ResultadoComando(ComandoHirax.encontrarBaston);
     }
 
-    // ── Nuevo: modo descanso del bastón ─────────────────────────────────────
+    // ── Modo descanso del bastón ─────────────────────────────────────────
     if (_match(t, ['descansa', 'modo descanso', 'pausa el baston',
         'pausa baston', 'deja de vibrar', 'apaga el sensor del baston',
         'ponte a descansar', 'quiero descansar', 'voy a descansar',
@@ -206,7 +211,7 @@ class SttService {
       return const ResultadoComando(ComandoHirax.desactivarDescanso);
     }
 
-    print('[CMD] Wake word sin comando: "$t"');
+    print('[CMD] Comando no reconocido: "$t"');
     return const ResultadoComando(ComandoHirax.desconocido);
   }
 
@@ -218,21 +223,6 @@ class SttService {
       .replaceAll('ó','o').replaceAll('ú','u').replaceAll('ü','u')
       .replaceAll('ñ','n').replaceAll('¿','').replaceAll('?','')
       .replaceAll('¡','').replaceAll('!','').replaceAll(',','');
-
-  bool _tieneWakeWord(String t) => const [
-    'hirax', 'hirac', 'hirak', 'hirack', 'hiracks', 'hiracs',
-    'hierax', 'hierac', 'hierak', 'hierack',
-    'hyrax', 'hyrac', 'hyrak',
-    'herax', 'herac', 'herak', 'herack',
-    'irax', 'irac', 'irak', 'irack', 'iracks',
-    'yerax', 'yerac', 'yerak',
-    'jirax', 'jirac', 'jirak', 'jirack',
-    'jerax', 'jerac', 'jerak',
-    'airax', 'airac', 'airak',
-    'eirax', 'eirac', 'eirak',
-    'iraq', 'iraqs', 'iraks', "airax", "eirax", 'hirap', "airack", 'hirav', 'hiracs', 'hiracks', 'hieracks', 'hyraxx',
-    'hirap', 'hirav',
-  ].any((v) => t.contains(v));
 
   bool _match(String texto, List<String> frases) =>
       frases.any((f) => texto.contains(f));

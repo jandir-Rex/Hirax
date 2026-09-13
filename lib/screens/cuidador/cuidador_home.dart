@@ -10,6 +10,7 @@ import '../auth/login_screen.dart';
 import 'vincular_screen.dart';
 import 'grabar_mensaje_screen.dart';
 import 'mapa_sos_screen.dart';
+import 'enviar_wifi_screen.dart';
 
 class CuidadorHome extends StatefulWidget {
   const CuidadorHome({super.key});
@@ -448,6 +449,22 @@ class _CuidadorHomeState extends State<CuidadorHome>
         'color': Colors.purple,
         'onTap': () =>
             _snack('Función disponible si hay 2 cuidadores'),
+      },
+      // ── NUEVO: Enviar credenciales WiFi al bastón (vía escaneo QR) ────────
+      {
+        'icono': Icons.wifi,
+        'label': 'Enviar WiFi al bastón',
+        'color': Colors.teal,
+        'onTap': () {
+          if (_invidente != null) {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const EnviarWifiScreen()),
+            );
+          } else {
+            _snack('Primero vincula con un invidente');
+          }
+        },
       },
     ];
 
