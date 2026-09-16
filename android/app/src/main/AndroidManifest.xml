@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- ── Permisos existentes ─────────────────────────────────────────── -->
     <uses-permission android:name="android.permission.INTERNET"/>
@@ -11,13 +12,31 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
 
-    <!-- ── Permisos nuevos para ForegroundService always-on ───────────── -->
+    <!-- ── Permisos existentes para ForegroundService always-on ───────── -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <!-- Permite arrancar el servicio cuando el SO reinicia el teléfono -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+
+    <!-- ── BLE (NUEVO) — vinculación del bastón ────────────────────────── -->
+    <!--
+        BLUETOOTH_SCAN con neverForLocation: le dice al sistema que el
+        escaneo BLE NO se usa para inferir ubicación, así en Android 12+
+        no hace falta pedir ACCESS_FINE_LOCATION solo por escanear BLE
+        (aunque la dejamos arriba porque GPS/mapa SOS sí la necesita).
+    -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true"/>
+
+    <!-- ── NFC (NUEVO) — disparador físico alterno de vinculación ──────── -->
+    <uses-permission android:name="android.permission.NFC"/>
+    <uses-feature android:name="android.hardware.nfc" android:required="false"/>
 
     <application
         android:label="hirax"
@@ -43,7 +62,7 @@
             </intent-filter>
         </activity>
 
-        <!-- ── ForegroundService de audio (NUEVO) ──────────────────────── -->
+        <!-- ── ForegroundService de audio (sin cambios) ────────────────── -->
         <!--
             foregroundServiceType="microphone" es OBLIGATORIO en Android 14+.
             Sin esto, el sistema lanza una excepción al llamar startForegroundService().

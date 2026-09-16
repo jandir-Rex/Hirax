@@ -19,6 +19,8 @@ import '../../models/wifi_config_model.dart';
 import '../auth/login_screen.dart';
 import 'qr_screen.dart';
 import 'mensajes_invidente_screen.dart';
+import '../../services/baston_ble_service.dart';
+import '../../services/nfc_service.dart';
 
 class InvidenteHome extends StatefulWidget {
   const InvidenteHome({super.key});
@@ -37,6 +39,8 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   final _baston   = BastonService();
   final _camara   = CamaraService();
   final _wifiService = WifiVinculacionService();
+  final _bastonBle = BastonBleService();
+  final _nfc = NfcService();
 
   final _audioPlayer = AudioPlayer();
 
@@ -50,8 +54,9 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   final Set<String> _wifiProcesadas = {};
   StreamSubscription? _mensajesSub;
   StreamSubscription? _wifiSub;
+  StreamSubscription<ModoConexion>? _bastonModoSub;
 
-  // ── Cola compartida de anuncios TTS (bienvenida + mensajes + wifi) ─────────
+  // ── Cola compartida de anuncios TTS (bienvenida + mensajes + wifi + bastón) ─
   // Todo lo que hable por TTS de forma "espontánea" (no disparado por un
   // comando de voz directo del usuario) pasa por acá, para que nunca se
   // solapen dos pausarParaTts()/reanudarTrasTts() al mismo tiempo. Eso era
@@ -72,6 +77,8 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   void dispose() {
     _mensajesSub?.cancel();
     _wifiSub?.cancel();
+    _bastonModoSub?.cancel();
+    _nfc.detenerEscuchaContinua();
     _audioPlayer.dispose();
     _stt.detenerLoop();
     _sos.detenerActualizacionUbicacion();
@@ -106,6 +113,30 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     // Iniciar conexión con el bastón en segundo plano
     _baston.init();
 
+    // ── "Bastón listo para interacción" ─────────────────────────────────────
+    // Se dispara cada vez que el bastón pasa de desconectado a operativo
+    // (MQTT o WiFi local) — sin importar qué disparó la reconexión (voz,
+    // NFC, o que simplemente ya tenía WiFi guardado y conectó solo).
+    // Esto es DISTINTO de "Bastón conectado" (que se dice apenas el link
+    // BLE está listo, mucho antes de que el WiFi/MQTT funcionen).
+    _bastonModoSub = _baston.modoStream.listen((modo) {
+      if (modo != ModoConexion.desconectado) {
+        _encolarAnuncio(() async {
+          await _stt.pausarParaTts();
+          await _tts.hablar('Bastón listo para interacción.');
+          await _stt.reanudarTrasTts();
+        });
+      }
+    });
+
+    // Disparador NFC — tocar el mango del bastón con el celular reintenta
+    // el envío de credenciales guardadas por BLE.
+    _nfc.iniciarEscuchaContinua(
+      onDisparo: () {
+        _intentarConectarBastonPorBle();
+      },
+    );
+
     // ── Saludo de bienvenida — ahora pasa por la cola compartida ────────────
     // Si en este mismo instante llega un mensaje pendiente o una credencial
     // WiFi (listeners ya activos desde initState), se encolará detrás de
@@ -139,7 +170,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     });
   }
 
-  // ── Cola compartida de anuncios (bienvenida + mensajes + wifi) ─────────────
+  // ── Cola compartida de anuncios (bienvenida + mensajes + wifi + bastón) ────
 
   Future<void> _encolarAnuncio(Future<void> Function() anuncio) async {
     _colaAnuncios.add(anuncio);
@@ -235,10 +266,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
 
             try {
               await _wifiService.guardarLocalYMarcar(cred, 'enviado_ble');
-              // TODO: enganchar aquí el intento real de envío BLE al bastón
-              // cuando esté listo baston_ble_service.dart. Si el BLE ya está
-              // conectado, se envía de inmediato; si no, queda guardado
-              // localmente y se reintenta apenas conecte.
+              await _intentarConectarBastonPorBle();
             } catch (e) {
               print('▶ [WIFI] Error guardando credencial: $e');
             }
@@ -249,6 +277,35 @@ class _InvidenteHomeState extends State<InvidenteHome> {
       },
       onError: (e) => print('▶ [WIFI] Stream error: $e'),
     );
+  }
+
+  // ── Conexión del bastón por BLE con las credenciales guardadas ────────────
+
+  Future<void> _intentarConectarBastonPorBle() async {
+    final creds = await _wifiService.credencialesGuardadasLocal();
+    if (creds == null) return;
+
+    final enviado = await _bastonBle.enviarCredenciales(
+      ssid: creds['ssid']!,
+      pass: creds['pass']!,
+      // Inmediato — el link BLE ya está listo (el bastón está cerca y
+      // enlazado), independiente de si el WiFi/MQTT llegan a funcionar.
+      onConectadoBle: () {
+        _encolarAnuncio(() async {
+          await _stt.pausarParaTts();
+          await _tts.hablar('Bastón conectado.');
+          await _stt.reanudarTrasTts();
+        });
+      },
+      // "Bastón listo para interacción" ya NO se dice acá — se dice
+      // cuando _bastonModoSub detecta que MQTT/WiFi realmente conectó.
+      // Este callback queda solo como log/diagnóstico.
+      onConectadoWifi: () {
+        print('▶ [BLE] El ESP32 confirmó WiFi conectado (señal BLE).');
+      },
+    );
+
+    if (!enviado) print('▶ [BLE] No se encontró el bastón cerca.');
   }
 
   // ── Ejecución de comandos ──────────────────────────────────────────────────
@@ -571,6 +628,8 @@ class _InvidenteHomeState extends State<InvidenteHome> {
             onPressed: () async {
               _mensajesSub?.cancel();
               _wifiSub?.cancel();
+              _bastonModoSub?.cancel();
+              _nfc.detenerEscuchaContinua();
               _stt.detenerLoop();
               await _auth.logout();
               if (!mounted) return;

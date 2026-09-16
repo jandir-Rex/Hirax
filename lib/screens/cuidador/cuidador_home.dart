@@ -11,6 +11,7 @@ import 'vincular_screen.dart';
 import 'grabar_mensaje_screen.dart';
 import 'mapa_sos_screen.dart';
 import 'enviar_wifi_screen.dart';
+import 'configurar_nfc_screen.dart';
 
 class CuidadorHome extends StatefulWidget {
   const CuidadorHome({super.key});
@@ -465,6 +466,16 @@ class _CuidadorHomeState extends State<CuidadorHome>
             _snack('Primero vincula con un invidente');
           }
         },
+      },
+      // ── NUEVO: Configurar tag NFC ──────────────────────────────────────────
+      {
+        'icono': Icons.nfc,
+        'label': 'Configurar tag NFC',
+        'color': Colors.indigo,
+        'onTap': () => Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const ConfigurarNfcScreen()),
+        ),
       },
     ];
 

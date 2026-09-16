@@ -50,7 +50,7 @@ dependencies:
 
     # Utilidades
   shared_preferences: ^2.3.2
-  flutter_secure_storage: ^9.2.2   # ← NUEVO: guarda credenciales WiFi cifradas
+  flutter_secure_storage: ^9.2.2   # ← guarda credenciales WiFi cifradas
   intl: ^0.20.2
   uuid: ^4.5.3
   url_launcher: ^6.3.2
@@ -61,6 +61,11 @@ dependencies:
   # ── Wake Word — Sherpa-ONNX ────────────────────────────────────────────
   sherpa_onnx: ^1.10.30
   mqtt_client: ^10.11.11
+
+  # ── BLE + NFC — vinculación del bastón (NUEVO) ─────────────────────────
+  flutter_reactive_ble: ^5.5.0
+  nfc_manager: ^4.1.1
+  nfc_manager_ndef: ^1.1.0
 
   # Cámara
   camera: ^0.11.0+2
