@@ -432,6 +432,10 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         return;
 
       case ComandoHirax.encontrarBaston:
+        if (!_baston.conectado) {
+          await _tts.hablar('El bastón no está conectado.');
+          break;
+        }
         await _tts.hablar('Buscando el bastón.');
         final exito = await _baston.encontrar();
         await _tts.hablar(exito
@@ -442,11 +446,19 @@ class _InvidenteHomeState extends State<InvidenteHome> {
         return;
 
       case ComandoHirax.activarDescanso:
+        if (!_baston.conectado) {
+          await _tts.hablar('El bastón no está conectado.');
+          break;
+        }
         await _tts.hablar('Bastón en modo descanso. El sensor y los motores quedan en pausa.');
         await _baston.activarDescanso();
         break;
 
       case ComandoHirax.desactivarDescanso:
+        if (!_baston.conectado) {
+          await _tts.hablar('El bastón no está conectado.');
+          break;
+        }
         await _tts.hablar('Bastón reactivado. El sensor vuelve a funcionar.');
         await _baston.desactivarDescanso();
         break;
@@ -473,12 +485,10 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     required Future<String> Function(Uint8List imagen, double? distancia) accion,
   }) async {
     await _stt.pausarParaTts();
-    await _tts.hablar(mensajeEspera);
 
     Uint8List? imagen;
     double? distancia;
 
-    // Intentar con bastón primero
     if (_baston.conectado) {
       print('[VISION] Usando cámara del bastón (${_baston.modo.name})');
       distancia = await _baston.obtenerDistanciaMetros();
@@ -487,15 +497,15 @@ class _InvidenteHomeState extends State<InvidenteHome> {
       if (imagen == null) {
         print('[VISION] Bastón conectado pero foto falló → fallback celular');
         await _tts.hablar(
-          'No pude obtener imagen del bastón, '
-          'usando la cámara del teléfono.',
+          'No pude obtener imagen del bastón. Usaré la cámara del celular.',
         );
+        await _cuentaRegresivaFoto();
+        imagen = await _camara.tomarFoto();
       }
-    }
-
-    // Fallback a cámara del celular
-    if (imagen == null) {
-      print('[VISION] Usando cámara del celular');
+    } else {
+      print('[VISION] Bastón no conectado → cámara del celular');
+      await _tts.hablar('Bastón no conectado. Usaré la cámara del celular.');
+      await _cuentaRegresivaFoto();
       imagen = await _camara.tomarFoto();
     }
 
@@ -508,6 +518,11 @@ class _InvidenteHomeState extends State<InvidenteHome> {
       return;
     }
 
+    // El mensaje de "espera" (analizando/identificando/leyendo) se dice
+    // recién acá, ya con la imagen en mano — así no queda raro el orden
+    // cuando hubo cuenta regresiva de por medio.
+    await _tts.hablar(mensajeEspera);
+
     try {
       final descripcion = await accion(imagen, distancia);
       await _tts.hablar(descripcion);
@@ -517,6 +532,15 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     }
 
     await _stt.reanudarTrasTts();
+  }
+
+  // Cuenta regresiva hablada antes de usar la cámara del celular — le da
+  // al usuario un par de segundos reales para apuntar el teléfono, ya
+  // que no puede ver una vista previa como lo haría alguien con visión.
+  Future<void> _cuentaRegresivaFoto() async {
+    await _tts.hablar('Apunta el celular hacia el frente. Foto en tres.');
+    await _tts.hablar('Dos.');
+    await _tts.hablar('Uno.');
   }
 
   // ── SOS ───────────────────────────────────────────────────────────────────
