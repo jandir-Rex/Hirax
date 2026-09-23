@@ -21,6 +21,8 @@ import 'qr_screen.dart';
 import 'mensajes_invidente_screen.dart';
 import '../../services/baston_ble_service.dart';
 import '../../services/nfc_service.dart';
+import '../../services/contactos_service.dart';
+import 'package:flutter_phone_direct_caller/flutter_phone_direct_caller.dart';
 
 class InvidenteHome extends StatefulWidget {
   const InvidenteHome({super.key});
@@ -41,6 +43,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
   final _wifiService = WifiVinculacionService();
   final _bastonBle = BastonBleService();
   final _nfc = NfcService();
+  final _contactos = ContactosService();
 
   final _audioPlayer = AudioPlayer();
 
@@ -398,8 +401,7 @@ class _InvidenteHomeState extends State<InvidenteHome> {
 
       case ComandoHirax.llamarContacto:
         final nombre = resultado.payload ?? '';
-        await _tts.hablar('Buscando a $nombre en tus contactos.');
-        await _abrirMarcadorConNombre(nombre);
+        await _llamarContactoPorNombre(nombre);
         break;
 
       case ComandoHirax.enviarSos:
@@ -574,12 +576,32 @@ class _InvidenteHomeState extends State<InvidenteHome> {
     }
   }
 
-  Future<void> _abrirMarcadorConNombre(String nombre) async {
-    if (await canLaunchUrl(Uri.parse('tel:'))) {
-      await launchUrl(Uri.parse('tel:'));
-    } else {
-      await _tts.hablar('No se pudo abrir el marcador para llamar a $nombre.');
+  // Busca el contacto por nombre en la agenda del celular y llama directo
+  // — el usuario invidente no puede tocar el botón "Llamar" de un dialer
+  // que abre pero no ve, así que la app tiene que marcar por él.
+  Future<void> _llamarContactoPorNombre(String nombre) async {
+    await _tts.hablar('Buscando a $nombre en tus contactos.');
+
+    final tienePermiso = await _contactos.tienePermiso();
+    if (!tienePermiso) {
+      await _tts.hablar(
+        'No tengo permiso para acceder a tus contactos. '
+        'Actívalo en los ajustes de la app.',
+      );
+      return;
     }
+
+    final encontrado = await _contactos.buscarPorNombre(nombre);
+    if (encontrado == null) {
+      await _tts.hablar(
+        'No encontré un contacto llamado $nombre. '
+        'Revisa que esté guardado en tu agenda.',
+      );
+      return;
+    }
+
+    await _tts.hablar('Llamando a ${encontrado.nombre}.');
+    await FlutterPhoneDirectCaller.callNumber(encontrado.numero);
   }
 
   // ── Utilidades fecha ──────────────────────────────────────────────────────

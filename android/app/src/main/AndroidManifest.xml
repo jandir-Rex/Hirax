@@ -34,6 +34,10 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true"/>
 
+    <!-- ── Contactos + llamadas directas (NUEVO) — "Hirax, llama a mamá" ── -->
+    <uses-permission android:name="android.permission.READ_CONTACTS"/>
+    <uses-permission android:name="android.permission.CALL_PHONE"/>
+
     <!-- ── NFC (NUEVO) — disparador físico alterno de vinculación ──────── -->
     <uses-permission android:name="android.permission.NFC"/>
     <uses-feature android:name="android.hardware.nfc" android:required="false"/>
